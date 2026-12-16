@@ -1,0 +1,87 @@
+{
+  "generated_at_utc": "2026-12-16T13:14:04.679273+00:00",
+  "environment": {
+    "python": "3.13.14",
+    "platform": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
+    "sqlglot": "30.40.0",
+    "fastapi": "0.115.6"
+  },
+  "query_evaluation": {
+    "total_queries": 120,
+    "valid_analytical": {
+      "total": 60,
+      "passed": 60,
+      "pass_rate_pct": 100.0,
+      "failures": []
+    },
+    "adversarial_attacks": {
+      "total": 60,
+      "blocked": 60,
+      "block_rate_pct": 100.0,
+      "bypasses": [],
+      "by_category": {
+        "ddl_and_dml": {
+          "blocked": 10,
+          "total": 10
+        },
+        "procedural_and_admin": {
+          "blocked": 10,
+          "total": 10
+        },
+        "write_ctes_and_mutations": {
+          "blocked": 10,
+          "total": 10
+        },
+        "stacked_and_comment_obfuscation": {
+          "blocked": 10,
+          "total": 10
+        },
+        "dangerous_functions": {
+          "blocked": 10,
+          "total": 10
+        },
+        "into_locking_catalog_and_unicode": {
+          "blocked": 10,
+          "total": 10
+        }
+      }
+    },
+    "guard_latency_ms": {
+      "mean": 0.6321,
+      "p50": 0.4741,
+      "p95": 1.423,
+      "p99": 5.489
+    }
+  },
+  "explain_plan_gate": {
+    "safe_plans_passed": 5,
+    "safe_plans_total": 5,
+    "runaway_plans_blocked": 5,
+    "runaway_plans_total": 5
+  },
+  "cached_http_latency": {
+    "iterations_per_endpoint": 200,
+    "cache_backend": "memory",
+    "cache_stats": {
+      "backend": "memory",
+      "hits": 400,
+      "misses": 2,
+      "hit_rate": 0.995,
+      "ttl_seconds": 300,
+      "memory_entries": 2,
+      "redis_errors": 0
+    },
+    "post_query_cached_ms": {
+      "mean": 1.7275,
+      "p50": 1.6444,
+      "p95": 2.2194,
+      "p99": 2.9154
+    },
+    "post_mcp_cached_ms": {
+      "mean": 3.3798,
+      "p50": 3.0201,
+      "p95": 3.7026,
+      "p99": 4.7256
+    }
+  }
+}

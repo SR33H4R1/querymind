@@ -18,6 +18,16 @@ class Settings(BaseSettings):
     max_rows: int = 500
     statement_timeout: str = "10s"
 
+    # EXPLAIN plan-cost gating
+    explain_gate_enabled: bool = True
+    max_explain_cost: float = 100_000.0
+    max_explain_rows: int = 100_000
+
+    # Redis query-result cache (gracefully falls back to in-memory LRU)
+    redis_url: str | None = None
+    cache_ttl_seconds: int = 300
+    cache_max_entries: int = 512
+
     # LLM (OpenAI-compatible)
     llm_api_key: str | None = None
     llm_base_url: str | None = None

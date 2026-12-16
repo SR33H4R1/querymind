@@ -1,82 +1,159 @@
 # QueryMind
 
-**Natural language → safe, read-only PostgreSQL.** QueryMind introspects a live database schema, asks an LLM for a single `SELECT`, validates it through a multi-layer safety guard, runs it inside a read-only transaction, and returns JSON — over both a REST API and a small web UI.
+**Natural language → safe, read-only PostgreSQL.** QueryMind introspects a live PostgreSQL schema, translates natural-language questions into SQL via any OpenAI-compatible LLM, enforces a **3-layer `sqlglot` AST safety guard + `EXPLAIN` plan-cost gate**, caches results in **Redis** (with graceful in-memory LRU fallback), and exposes both a **REST API + Web UI** and a **Model Context Protocol (MCP) JSON-RPC 2.0 server** (`/mcp`).
 
 ![Demo UI](screenshots/demo.png)
 
-## Why it's interesting
+## Why it's built this way
 
-The hard part of "text-to-SQL" isn't generating SQL — it's **never letting a generated query damage your database.** This project treats the LLM as untrusted and enforces safety at three independent layers:
+The hard part of text-to-SQL isn't generating SQL — it's **guaranteeing an untrusted LLM output can never mutate data, exfiltrate server files, or take down PostgreSQL with a runaway scan.** QueryMind fails closed across three independent safety layers:
 
-1. **Prompt** — the model is instructed to return one read-only `SELECT` and nothing else.
-2. **Static guard** (`app/guards.py`) — strips comments, rejects multiple statements, allows only `SELECT` / `WITH`, and blocks dangerous keywords (`DROP`, `DELETE`, …) and functions (`pg_read_file`, `lo_import`, `dblink`, …).
-3. **Execution** (`app/database.py`) — runs inside `SET TRANSACTION READ ONLY` with a `statement_timeout` and a hard row cap, so even a query that slipped past the guard cannot write or hang.
-
-If any layer is unsure, the request is rejected — **fail closed, not open.**
+1. **Layer 1 — Structural `sqlglot` AST Allowlist (`app/guards.py`)**
+   - Rejects NUL bytes, BOM, zero-width/bidirectional Unicode tricks, empty/comment-only input, and statement-separator semicolons (`sqlglot.tokenize(..., read="postgres")`).
+   - Parses with `sqlglot.parse(..., read="postgres")` and requires exactly one root `SELECT`, `UNION`, `INTERSECT`, or `EXCEPT` statement.
+   - Walks the entire AST to block DDL/DML (`DROP`, `DELETE`, `UPDATE`, `INSERT`, `ALTER`, `TRUNCATE`, `CREATE`, `GRANT`, `REVOKE`, `MERGE`, `COPY`), write-CTEs (`WITH d AS (DELETE ... RETURNING *) SELECT * FROM d`), row locks (`FOR UPDATE` / `FOR SHARE`), transaction/session commands (`DO`, `CALL`, `SET`, `VACUUM`, `PREPARE`, `EXECUTE`), and unparsed `Command` fallbacks.
+2. **Layer 2 — Semantic AST Inspection (`app/guards.py`)**
+   - Blocks `SELECT ... INTO` table creation.
+   - Blocks dangerous PostgreSQL functions (`pg_sleep`, `pg_read_file`, `pg_read_binary_file`, `pg_ls_dir`, `pg_stat_file`, `dblink`, `dblink_exec`, `lo_import`, `lo_export`, `pg_terminate_backend`, `pg_cancel_backend`, `set_config`, `current_setting`, `query_to_xml`, advisory locks) regardless of casing, quoting, inline comments, or schema qualification (`pg_catalog.*`, `public.*`).
+   - Blocks direct reads of sensitive system catalogs (`pg_shadow`, `pg_authid`, `pg_hba_file_rules`, `pg_file_settings`).
+3. **Layer 3 — Execution Limits & `EXPLAIN` Plan-Cost Gate (`app/guards.py`, `app/database.py`)**
+   - Injects or caps a top-level `LIMIT <= MAX_ROWS` directly on the AST (including capping `LIMIT ALL`, arithmetic expressions, and `FETCH FIRST N ROWS ONLY`).
+   - Runs inside `SET TRANSACTION READ ONLY` with `SET LOCAL statement_timeout`.
+   - Runs `EXPLAIN (FORMAT JSON)` before execution and rejects runaway query plans exceeding `MAX_EXPLAIN_COST` or `MAX_EXPLAIN_ROWS` (`HTTP 422`).
 
 ## Architecture
 
-```
-question ──▶ POST /query ──▶ introspect schema ──▶ LLM (SELECT) ──▶ guard ──▶ READ ONLY exec ──▶ JSON
-                             information_schema     app/llm.py    app/guards.py  app/database.py
+```mermaid
+flowchart LR
+    Client["REST Client / Web UI"] --> Nginx["Nginx Reverse Proxy (:80)"]
+    Agent["MCP AI Agent"] --> Nginx
+    Nginx --> API["FastAPI Service (:8000)"]
+    API --> Cache["QueryCache (Redis + LRU Fallback)"]
+    Cache -- "Cache Hit" --> API
+    Cache -- "Cache Miss" --> Schema["Schema Introspector (information_schema)"]
+    Schema --> LLM["OpenAI-Compatible LLM"]
+    LLM --> Guard["3-Layer sqlglot AST Guard"]
+    Guard --> Explain["EXPLAIN Cost Gate + READ ONLY Tx"]
+    Explain --> PG["PostgreSQL 16"]
+    PG --> Cache
 ```
 
-## Quickstart (Docker)
+## Reproducible Benchmarks (`benchmarks/results.json`)
+
+Run the benchmark locally (no live Postgres or Redis required):
 
 ```bash
-cp .env.example .env        # then set LLM_API_KEY
+python scripts/benchmark_eval.py
+```
+
+Measured on Python `3.13.14` / `sqlglot 30.40.0` / `FastAPI 0.115.6` (exact output saved in [benchmarks/results.json](benchmarks/results.json)):
+
+| Benchmark Metric | Measured Result |
+|---|---|
+| **120-Query Guard Evaluation — Valid Analytical SQL** | **60 / 60 passed (100.0%)** |
+| **120-Query Guard Evaluation — Adversarial Attacks** | **60 / 60 blocked (100.0%)** across 6 attack classes |
+| **3-Layer `sqlglot` AST Guard Latency** | **p50 = 0.47 ms · p95 = 1.42 ms · mean = 0.63 ms** |
+| **`EXPLAIN` Plan-Cost Gate Accuracy** | **5 / 5 safe passed · 5 / 5 runaway blocked** |
+| **`POST /query` Cached Latency (`n=200`, LRU fallback)** | **p50 = 1.64 ms · p95 = 2.22 ms · p99 = 2.92 ms** |
+| **`POST /mcp` Cached Latency (`n=200`, AST + cache)** | **p50 = 3.02 ms · p95 = 3.70 ms · p99 = 4.73 ms** |
+
+## Quickstart (Docker Compose)
+
+Starts **PostgreSQL 16** (seeded via `seed.sql`), **Redis 7**, **FastAPI**, and **Nginx**:
+
+```bash
+cp .env.example .env        # set LLM_API_KEY
 docker compose up --build
 ```
 
-This starts Postgres (seeded with a small demo store schema) and the API together. Then open:
+Open:
+- Web UI (via Nginx) — `http://localhost/` (or direct API `http://localhost:8000/`)
+- Swagger Docs — `http://localhost:8000/docs`
+- MCP Discovery — `http://localhost:8000/mcp`
 
-- Web UI — http://localhost:8000/
-- Swagger — http://localhost:8000/docs
-
-Try: *"top 3 customers by total spend"* or *"how many orders per product category"*.
-
-## Local development
+## Local Development
 
 ```bash
-python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
-cp .env.example .env                                 # set DATABASE_URL + LLM_API_KEY
+cp .env.example .env        # configure DATABASE_URL, LLM_API_KEY (REDIS_URL optional)
 uvicorn app.main:app --reload
 ```
 
-### LLM provider
+### LLM Provider Configuration
 
-QueryMind talks to any **OpenAI-compatible** endpoint:
+QueryMind works with any **OpenAI-compatible** endpoint:
 
 | Provider | `LLM_BASE_URL` | `LLM_API_KEY` | `LLM_MODEL` |
 |---|---|---|---|
 | OpenAI | *(empty)* | your OpenAI key | `gpt-4o-mini` |
-| Ollama (local, free) | `http://localhost:11434/v1` | `ollama` | `llama3.1` |
+| Ollama (local) | `http://localhost:11434/v1` | `ollama` | `llama3.1` |
 
 ## Endpoints
 
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/health` | Liveness probe (no DB) |
+| `GET` | `/ready` | Readiness probe (verifies PostgreSQL connectivity) |
 | `GET` | `/schema` | Live `public` schema from `information_schema` |
-| `POST` | `/query` | `{ "question": "..." }` → `{ sql, rows, row_count }` |
+| `GET` | `/cache/stats` | Query cache hit/miss telemetry and active backend (`redis` / `memory`) |
+| `POST` | `/query` | `{ "question": "..." }` → `{ sql, rows, row_count, cached, cache_backend }` |
+| `GET` | `/mcp` | MCP server metadata and exposed tool list |
+| `POST` | `/mcp` | JSON-RPC 2.0 MCP endpoint (`initialize`, `ping`, `tools/list`, `tools/call`) |
 
-## Tests
+### Example `curl` Calls
+
+**Natural-language query (`POST /query`)**:
+
+```bash
+curl -s http://localhost:8000/query \
+  -H "Content-Type: application/json" \
+  -d '{"question": "Top 3 customers by total spend"}' | jq
+```
+
+**MCP JSON-RPC 2.0 (`POST /mcp`) — list tools & run guarded analytics**:
+
+```bash
+# 1. Initialize MCP session
+curl -s http://localhost:8000/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | jq
+
+# 2. List tools (describe_schema, query_analytics)
+curl -s http://localhost:8000/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq
+
+# 3. Execute read-only analytics via MCP (passes through 3-layer sqlglot guard + cache)
+curl -s http://localhost:8000/mcp \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": {
+      "name": "query_analytics",
+      "arguments": {
+        "sql": "SELECT country, COUNT(*) AS customers FROM customers GROUP BY country",
+        "limit": 50
+      }
+    }
+  }' | jq
+```
+
+## Tests & CI
 
 ```bash
 pip install -r requirements-dev.txt
+ruff check .
 pytest -q
 ```
 
-The suite focuses on the safety guard — proving that writes, DDL, multi-statements, comment-smuggling, and dangerous functions are all rejected while legitimate `SELECT` / `WITH` queries pass. CI runs them on every push (`.github/workflows/ci.yml`).
+The test suite includes **82 distinct adversarial SQL guard test cases** (100% block rate across DDL/DML, write-CTEs, stacked queries, comment smuggling, dangerous Postgres functions, `SELECT INTO`, row locking, sensitive catalogs, and Unicode tricks), plus tests for `LIMIT` enforcement, `EXPLAIN` plan-cost gating, Redis/LRU caching, and MCP JSON-RPC 2.0 endpoints. GitHub Actions runs `ruff` and `pytest` on every push (`.github/workflows/ci.yml`).
 
-## Deploy
+## Tech Stack
 
-Any container host works (Render, Railway, Fly.io). Provide `DATABASE_URL`, `LLM_API_KEY`, and `LLM_MODEL` as environment variables; the image runs `uvicorn app.main:app` by default.
-
-## Tech stack
-
-FastAPI · SQLAlchemy 2 · PostgreSQL · OpenAI-compatible LLM client · Docker · pytest · GitHub Actions · vanilla HTML/CSS/JS
+FastAPI · `sqlglot` · SQLAlchemy 2 · PostgreSQL 16 · Redis 7 · Model Context Protocol (JSON-RPC 2.0) · Nginx · Docker Compose · pytest · ruff · GitHub Actions
 
 ## License
 
